@@ -1,0 +1,379 @@
+/*
+ * =====================================================================================
+ * ORDER CONFIRMATION ACQUIRED - CARD 174166 - FULL IMPLEMENTATION (CONSOLIDATED)
+ * =====================================================================================
+ *
+ * This single file contains everything needed to close the gap between the current
+ * backend (6-step lightweight workflow) and the spec (Document Upload, Document
+ * Library, Acquire Grid, Journal Notes, Document Metadata, Confirm Validation,
+ * Journal Documentation, Tasks, Notifications).
+ *
+ * HOW TO USE THIS FILE:
+ *   It is organized into sections. Each section below belongs in a DIFFERENT real
+ *   file in your project (Java doesn't allow multiple public top-level classes per
+ *   file) - copy each section into the file named in its header comment.
+ *
+ *   SECTION 1 -> OrderConfirmationAcquiredRequest.java   (UPDATE existing file)
+ *   SECTION 2 -> AcquireDocumentUploadRequest.java        (NEW file)
+ *   SECTION 3 -> AcquireDocumentDTO.java                  (NEW file)
+ *   SECTION 4 -> JournalEntryRequest.java                 (NEW file, or reuse existing)
+ *   SECTION 5 -> AMERICASJobWorkflow2Dao.java             (UPDATE existing file - methods only)
+ *   SECTION 6 -> Notes on what's still missing / needs input
+ *
+ * PLACEHOLDERS USED (not confirmed to exist in your codebase under these names):
+ *   - documentService         : upload / validate / list / clear-default logic.
+ *                                Per the spec, this workflow should behave like TOB
+ *                                Agreed - so ideally this is whatever service TOB
+ *                                Agreed already uses for document upload. If you
+ *                                give me that class, I'll re-point these calls
+ *                                directly instead of guessing.
+ *   - documentLibraryService  : saves documents into a named job document-library folder.
+ *   - journalEntryService     : creates a structured journal entry (separate from
+ *                                commonDBServices.workflowAudit, which looks like a
+ *                                plain audit log rather than the richer entry spec'd).
+ *   - UploadedDocument         : assumed entity/model returned by documentService with
+ *                                getId/getFileName/getDescription/isDefaultFlag/
+ *                                getCreatedBy/getCreatedDate/getModifiedBy/getModifiedDate.
+ *
+ *   Every placeholder call below is marked with a "// PLACEHOLDER" comment. Everything
+ *   else (validation, field updates, existing audit call, response wrapping) follows
+ *   the pattern already used in your current orderConfirmationAcquired() method.
+ * =====================================================================================
+ */
+
+
+// =====================================================================================
+// SECTION 1 - FILE: OrderConfirmationAcquiredRequest.java  (UPDATE EXISTING FILE)
+// -------------------------------------------------------------------------------------
+// Changes from current version:
+//   - journalNotes: was commented out, now active (spec: free-text Journal Notes field)
+//   - documentIds: NEW - references documents uploaded earlier in this same workflow
+//     session (via the upload modal), sent when the user clicks Confirm.
+// =====================================================================================
+
+package com.hays.ats.natives.entity.job.dto.request;
+
+import java.util.Date;
+import java.util.List;
+
+import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+import com.fasterxml.jackson.databind.annotation.JsonSerialize;
+import lombok.Data;
+
+@Data
+@HaysNotNullValidator
+public class OrderConfirmationAcquiredRequest extends CommonRequestDTO {
+
+    @JsonDeserialize(using = GuidToIdDeserializer.class)
+    @JsonSerialize(using = IdToGuidSerializer.class)
+    private Long guid;
+
+    @JsonFormat(shape = JsonFormat.Shape.STRING, pattern = "yyyy-MM-dd")
+    private Date orderConfirmationDate;
+
+    // Free-text notes entered by the user; recorded on the Journal Entry (SECTION 4).
+    private String journalNotes;
+
+    // IDs of documents uploaded during THIS workflow session (via SECTION 2's upload
+    // endpoint), sent when Confirm is clicked. Spec requires only THIS session's
+    // uploads to be recorded on the journal entry - not the full historical Acquire
+    // table - which is why this is a plain list of IDs collected client-side during
+    // the current session, rather than "all documents on the job".
+    private List<Long> documentIds;
+
+    private Long userId;
+}
+
+
+// =====================================================================================
+// SECTION 2 - FILE: AcquireDocumentUploadRequest.java  (NEW FILE)
+// -------------------------------------------------------------------------------------
+// Backs the "Upload Document" modal. Spec requires single-file upload (not batch),
+// so this is a separate endpoint/request from Confirm - called once per file.
+// =====================================================================================
+
+package com.hays.ats.natives.entity.job.dto.request;
+
+import org.springframework.web.multipart.MultipartFile;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+import lombok.Data;
+
+@Data
+public class AcquireDocumentUploadRequest {
+
+    @JsonDeserialize(using = GuidToIdDeserializer.class)
+    private Long jobRef;
+
+    private MultipartFile file;
+
+    // Optional description entered by the user in the upload modal.
+    private String description;
+
+    // Whether this upload should be marked as the default document.
+    private boolean setAsDefault;
+
+    private Long userId;
+}
+
+
+// =====================================================================================
+// SECTION 3 - FILE: AcquireDocumentDTO.java  (NEW FILE)
+// -------------------------------------------------------------------------------------
+// One row of the Acquire table. Spec requires exactly these columns: Name,
+// Description, Modified By, Modified Date, Created Date, Created By, Default Flag.
+// Used both as the upload response and as the list returned when the workflow launches.
+// =====================================================================================
+
+package com.hays.ats.natives.entity.job.dto.response;
+
+import java.util.Date;
+import lombok.Data;
+
+@Data
+public class AcquireDocumentDTO {
+
+    private Long documentId;
+    private String name;
+    private String description;
+    private String modifiedBy;
+    private Date modifiedDate;
+    private Date createdDate;
+    private String createdBy;
+    private boolean defaultFlag;
+    private Long fileSizeBytes;
+}
+
+
+// =====================================================================================
+// SECTION 4 - FILE: JournalEntryRequest.java  (NEW FILE - or reuse an existing
+//             journal-entry class if one already exists elsewhere in the codebase)
+// -------------------------------------------------------------------------------------
+// Represents the structured journal entry the spec requires on Confirm:
+// workflow name, journal notes, documents uploaded in THIS execution, user, timestamp.
+// =====================================================================================
+
+package com.hays.ats.natives.entity.job.dto.request;
+
+import java.util.Date;
+import java.util.List;
+import lombok.Data;
+
+@Data
+public class JournalEntryRequest {
+    private Long jobRef;
+    private String workflowName;
+    private String notes;
+    private List<String> documentNames;
+    private Long userId;
+    private Date entryDate;
+}
+
+
+// =====================================================================================
+// SECTION 5 - FILE: AMERICASJobWorkflow2Dao.java  (UPDATE EXISTING FILE - methods only)
+// -------------------------------------------------------------------------------------
+// Add the two new methods (uploadOrderConfirmationDocument, getAcquiredDocuments) and
+// REPLACE the existing orderConfirmationAcquired() method with the version below.
+// Everything else in the class (imports, other workflow methods, class declaration)
+// stays as-is.
+// =====================================================================================
+
+private static final String SIGNED_ORDER_CONFIRMATION_FOLDER = "Signed Order Confirmation";
+private static final String WORKFLOW_NAME_ORDER_CONFIRMATION_ACQUIRED = "Order Confirmation Acquired";
+private static final int MAX_ACQUIRE_DOCUMENTS = 6;
+
+/**
+ * Handles a single file upload into the Acquire section.
+ * Spec coverage: drag-and-drop/browse (client-side, this endpoint gets the resolved
+ * file), single file at a time, set as default, description, file name/size in
+ * response, upload validation, success message (implicit in 2xx response).
+ */
+@Transactional(rollbackFor = Exception.class)
+public APIResponse uploadOrderConfirmationDocument(AcquireDocumentUploadRequest uploadRequest, String domainname) throws Exception {
+
+    detailedLogger.info("Inside AMERICASJobWorkflow2Dao :: uploadOrderConfirmationDocument :: Start");
+
+    Long jobRef = uploadRequest.getJobRef();
+    AmericasPropJobGen propJobGen = propJobGenRepository.findTopByReferenceOrderByBisuniqueidAsc(jobRef);
+
+    if (Objects.isNull(propJobGen)) {
+        throw new ValidationException(HaysConstant.DATA_DOESN_T_EXIST);
+    }
+
+    MultipartFile file = uploadRequest.getFile();
+
+    // --- Upload validation ---
+    if (Objects.isNull(file) || file.isEmpty()) {
+        throw new ValidationException(HaysConstant.FILE_REQUIRED); // TODO: confirm actual constant name
+    }
+
+    // PLACEHOLDER: documentService.countDocumentsForJob
+    long existingDocCount = documentService.countDocumentsForJob(jobRef, SIGNED_ORDER_CONFIRMATION_FOLDER);
+    if (existingDocCount >= MAX_ACQUIRE_DOCUMENTS) {
+        throw new ValidationException("A maximum of " + MAX_ACQUIRE_DOCUMENTS + " documents can be uploaded."); // TODO: move to HaysConstant
+    }
+
+    // PLACEHOLDER: documentService.validateUpload - confirm allowed file types / max size
+    // against whatever TOB Agreed already enforces.
+    documentService.validateUpload(file);
+
+    // Spec: selecting a new default automatically un-defaults the previous default.
+    if (uploadRequest.isSetAsDefault()) {
+        // PLACEHOLDER: documentService.clearExistingDefault
+        documentService.clearExistingDefault(jobRef, SIGNED_ORDER_CONFIRMATION_FOLDER);
+    }
+
+    // PLACEHOLDER: documentService.uploadDocument - actually persists the file
+    UploadedDocument uploadedDocument = documentService.uploadDocument(
+            jobRef,
+            file,
+            uploadRequest.getDescription(),
+            uploadRequest.isSetAsDefault(),
+            uploadRequest.getUserId());
+
+    AcquireDocumentDTO responseDto = new AcquireDocumentDTO();
+    responseDto.setDocumentId(uploadedDocument.getId());
+    responseDto.setName(uploadedDocument.getFileName());
+    responseDto.setDescription(uploadedDocument.getDescription());
+    responseDto.setDefaultFlag(uploadedDocument.isDefaultFlag());
+    responseDto.setCreatedBy(uploadedDocument.getCreatedBy());
+    responseDto.setCreatedDate(uploadedDocument.getCreatedDate());
+    responseDto.setModifiedBy(uploadedDocument.getCreatedBy());
+    responseDto.setModifiedDate(uploadedDocument.getCreatedDate());
+    responseDto.setFileSizeBytes(file.getSize());
+
+    detailedLogger.info("Inside AMERICASJobWorkflow2Dao :: uploadOrderConfirmationDocument :: END");
+    return apiResponseUtil.successResponse(responseDto);
+}
+
+/**
+ * Returns the Acquire table contents when the workflow is launched - all previously
+ * downloaded/uploaded Order Confirmation documents for this job.
+ */
+public APIResponse getAcquiredDocuments(Long jobRef) throws Exception {
+
+    AmericasPropJobGen propJobGen = propJobGenRepository.findTopByReferenceOrderByBisuniqueidAsc(jobRef);
+    if (Objects.isNull(propJobGen)) {
+        throw new ValidationException(HaysConstant.DATA_DOESN_T_EXIST);
+    }
+
+    // PLACEHOLDER: documentService.getDocumentsForJob
+    List<UploadedDocument> documents = documentService.getDocumentsForJob(jobRef, SIGNED_ORDER_CONFIRMATION_FOLDER);
+
+    List<AcquireDocumentDTO> acquireDocumentDTOs = documents.stream().map(doc -> {
+        AcquireDocumentDTO dto = new AcquireDocumentDTO();
+        dto.setDocumentId(doc.getId());
+        dto.setName(doc.getFileName());
+        dto.setDescription(doc.getDescription());
+        dto.setDefaultFlag(doc.isDefaultFlag());
+        dto.setCreatedBy(doc.getCreatedBy());
+        dto.setCreatedDate(doc.getCreatedDate());
+        dto.setModifiedBy(doc.getModifiedBy());
+        dto.setModifiedDate(doc.getModifiedDate());
+        return dto;
+    }).collect(Collectors.toList());
+
+    return apiResponseUtil.successResponse(acquireDocumentDTOs);
+}
+
+/**
+ * Confirms the Order Confirmation Acquired workflow. REPLACES the existing method.
+ *
+ * Spec coverage:
+ *  - Confirm only enabled when >=1 document uploaded (validated here defensively -
+ *    UI should also disable the button client-side per spec)
+ *  - Update Signed Copy Acquired = YES              (unchanged from current code)
+ *  - Update Order Confirmation Date with workflow date (unchanged from current code)
+ *  - Save uploaded documents to "Signed Order Confirmation" document library folder (NEW)
+ *  - Record a structured journal entry: workflow name, journal notes, documents
+ *    uploaded during THIS execution only, user, timestamp (NEW)
+ *  - Close the workflow -> handled client-side on receiving the success response
+ */
+@Override
+@Transactional(rollbackFor = Exception.class)
+public APIResponse orderConfirmationAcquired(OrderConfirmationAcquiredRequest orderConfirmationAcquiredRequest, String domainname) throws Exception {
+
+    detailedLogger.info("Inside AMERICASJobWorkflow2Dao :: orderConfirmationAcquired :: Start");
+
+    Long jobRef = orderConfirmationAcquiredRequest.getGuid();
+    AmericasPropJobGen propJobGen = propJobGenRepository.findTopByReferenceOrderByBisuniqueidAsc(jobRef);
+
+    if (Objects.isNull(propJobGen)) {
+        throw new ValidationException(HaysConstant.DATA_DOESN_T_EXIST);
+    }
+
+    // --- NEW: Confirm validation - at least one document must have been uploaded ---
+    List<Long> documentIds = orderConfirmationAcquiredRequest.getDocumentIds();
+    if (CollectionUtils.isEmpty(documentIds)) {
+        throw new ValidationException("At least one document must be uploaded before confirming."); // TODO: move to HaysConstant
+    }
+
+    // --- EXISTING LOGIC (unchanged) - update job fields ---
+    propJobGen.setOrdCnfmDt(orderConfirmationAcquiredRequest.getOrderConfirmationDate());
+    propJobGen.setSignedCopy("Y");
+    propJobGenRepository.save(propJobGen);
+
+    // --- NEW: save uploaded documents into the job's document library folder ---
+    // PLACEHOLDER: documentLibraryService.saveToLibraryFolder
+    List<UploadedDocument> confirmedDocuments = documentLibraryService.saveToLibraryFolder(
+            jobRef,
+            documentIds,
+            SIGNED_ORDER_CONFIRMATION_FOLDER);
+
+    // --- NEW: structured journal entry - only THIS execution's documents ---
+    JournalEntryRequest journalEntryRequest = new JournalEntryRequest();
+    journalEntryRequest.setJobRef(jobRef);
+    journalEntryRequest.setWorkflowName(WORKFLOW_NAME_ORDER_CONFIRMATION_ACQUIRED);
+    journalEntryRequest.setNotes(orderConfirmationAcquiredRequest.getJournalNotes());
+    journalEntryRequest.setDocumentNames(confirmedDocuments.stream()
+            .map(UploadedDocument::getFileName)
+            .collect(Collectors.toList()));
+    journalEntryRequest.setUserId(orderConfirmationAcquiredRequest.getUserId());
+    journalEntryRequest.setEntryDate(new Date());
+
+    // PLACEHOLDER: journalEntryService.createEntry
+    journalEntryService.createEntry(journalEntryRequest);
+
+    // --- EXISTING LOGIC (unchanged) - generic audit trail, kept in addition to the
+    //     new structured journal entry above ---
+    List<Long> entityIds = new ArrayList<>();
+    entityIds.add(jobRef);
+    haysUtility.updateEntityListProc(StringUtils.join(entityIds, ","), orderConfirmationAcquiredRequest.getUserId());
+
+    commonDBServices.workflowAudit(jobRef, HaysConstant.JOB.toLowerCase(),
+            orderConfirmationAcquiredRequest.getWorkFlowName(),
+            orderConfirmationAcquiredRequest.getRequestedSource(),
+            orderConfirmationAcquiredRequest.getUserId(),
+            null);
+
+    // TODO - TASKS: spec lists "Tasks" as required but doesn't specify what task(s)
+    // should be created/closed on confirmation. Needs BA/product clarification -
+    // e.g. does confirming this workflow close an existing "Obtain Order Confirmation"
+    // task on the job? Add the task-service call here once confirmed.
+
+    // TODO - NOTIFICATIONS: spec lists "Notifications" as required but doesn't specify
+    // recipients, trigger condition, or channel (email/in-app/etc). Needs BA/product
+    // clarification - e.g. notify the recruiter/account manager that a signed order
+    // confirmation was received. Add the notification-service call here once confirmed.
+
+    detailedLogger.info("Inside AMERICASJobWorkflow2Dao :: orderConfirmationAcquired :: END");
+    return apiResponseUtil.successResponse(HaysConstant.SUCCESS_MESSAGE);
+}
+
+
+/*
+ * =====================================================================================
+ * SECTION 6 - STILL NEEDED / NOT CODED HERE
+ * -------------------------------------------------------------------------------------
+ * 1. Point the PLACEHOLDER calls above (documentService, documentLibraryService,
+ *    journalEntryService, UploadedDocument) at your real classes. Fastest way: share
+ *    the TOB Agreed workflow's document-upload code, since the spec explicitly says
+ *    this workflow should behave like TOB Agreed - I can then re-point every
+ *    placeholder call directly instead of guessing at an interface shape.
+ * 2. Tasks logic - needs BA/product input on what task gets created/closed.
+ * 3. Notifications logic - needs BA/product input on recipient/trigger/channel.
+ * 4. Confirm actual HaysConstant names used above (FILE_REQUIRED, max-doc-count message)
+ *    instead of the placeholder strings/guessed constant names.
+ * =====================================================================================
+ */
